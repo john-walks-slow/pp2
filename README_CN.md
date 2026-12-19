@@ -8,8 +8,8 @@
 
 **pp2 = PowerShell × pm2**
 
-> **当前状态**：v1.2.0 已发布到
-> [PowerShell Gallery](https://www.powershellgallery.com/packages/pp2)。
+> **当前状态**：[PowerShell Gallery](https://www.powershellgallery.com/packages/pp2)
+> 上最新为 v1.2.0；源码树为 v1.2.1，尚未发布到 Gallery。
 > 直接用 `Install-Module pp2` 安装，需要 PowerShell 7+。
 
 ## 安装

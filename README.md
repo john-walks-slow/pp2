@@ -8,8 +8,9 @@ PowerShell-based service manager for managing background processes with dependen
 
 **pp2 = PowerShell × pm2**
 
-> **Status:** v1.2.0 published to the
-> [PowerShell Gallery](https://www.powershellgallery.com/packages/pp2).
+> **Status:** v1.2.0 is the latest release on the
+> [PowerShell Gallery](https://www.powershellgallery.com/packages/pp2); the
+> source tree is v1.2.1 and is not on the Gallery yet.
 > Install with `Install-Module pp2`. Requires PowerShell 7+.
 
 ## Installation
