@@ -74,7 +74,28 @@ function Remove-ExitedChildren {
   }
 }
 
-Set-Content -Path $WatchPidPath -Value $PID -NoNewline
+# Claim the PID file under the same lock the parent uses. If the parent was
+# interrupted while we were loading (Ctrl+C, task killed), another pp2 command
+# may already have started a watchdog. Never let two watchdogs run for one
+# state root.
+$RunningPid = $null
+$Lock = Enter-WatchdogLock
+try {
+  $ExistingPid = Read-WatchdogPid
+  if ($ExistingPid -and $ExistingPid -ne $PID -and (Test-WatchdogProcess $ExistingPid)) {
+    $RunningPid = $ExistingPid
+  }
+  else {
+    Set-Content -Path $WatchPidPath -Value $PID -NoNewline
+  }
+}
+finally {
+  Exit-WatchdogLock $Lock
+}
+if ($RunningPid) {
+  Write-WatchdogLog "another watchdog is already running (pid=$RunningPid); exiting pid=$PID"
+  exit 0
+}
 Write-WatchdogLog "watchdog started pid=$PID interval=$Interval"
 
 while ($true) {

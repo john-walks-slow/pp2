@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Restarting the watchdog from concurrent `pp2 start` / logon-task runs no
+  longer races on `run/watchdog.pid.new` (`Move-Item ... does not exist`) or
+  kills the watchdog it just started. Watchdog start/stop is serialised per
+  state root, the old watchdog is stopped before a new one starts, and the
+  command waits until the watchdog claims `run/watchdog.pid` (up to 30 s).
+- A stale `run/watchdog.pid` that names a recycled PID no longer causes pp2 to
+  kill that unrelated process; process identity is checked before stopping.
+- `pp2 start` waits for the watchdog to load and reports a failed start with
+  stderr under `logs/watchdog.err.log`. `run/watchdog.services` is replaced
+  atomically so the watchdog never reads a truncated file.
+
 ## [1.2.0] - 2026-11-08
 
 ### Added

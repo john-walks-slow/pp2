@@ -1002,18 +1002,113 @@ function Stop-Many([string[]]$ServiceNames) {
   }
 }
 
-function Stop-Watchdog {
-  $WatchPidPath = Join-Path $RunDir 'watchdog.pid'
-  if (-not (Test-Path $WatchPidPath)) {
-    Write-Host 'watchdog not running'
-    return
-  }
+function Get-WatchdogMutexName {
+  <#
+  .SYNOPSIS
+    Name of the mutex that serialises watchdog process management.
 
-  $WatchPid = [int](Get-Content $WatchPidPath -Raw)
-  $WatchProcess = Get-Process -Id $WatchPid -ErrorAction SilentlyContinue
-  if ($WatchProcess) { & taskkill.exe /PID $WatchPid /F 2>&1 | Out-Null }
-  Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
-  Write-Host "stopped watchdog pid=$WatchPid"
+  .DESCRIPTION
+    A scheduled task and an interactive `pp2 start` can run at the same time
+    (two per-service logon tasks always do). Without a lock both read the old
+    PID, both start a watchdog and both write run/watchdog.pid.new, so one
+    deletes the temp file under the other -- the "Move-Item ... does not
+    exist" failure -- and a starter can read the PID its own new watchdog just
+    wrote as the "old" PID, killing the watchdog it was starting.
+
+    Local\ scopes the mutex to this logon session. pp2 run from another
+    session (SSH, a Windows service) is not serialised with it; Global\ needs
+    a privilege a normal user does not have.
+  #>
+  $Path = [IO.Path]::GetFullPath($RunDir).TrimEnd('\', '/').ToLowerInvariant()
+  $Sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $Hash = [BitConverter]::ToString(
+      $Sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Path))).Replace('-', '')
+  }
+  finally { $Sha.Dispose() }
+  return "Local\pp2-watchdog-$($Hash.Substring(0, 16))"
+}
+
+function Enter-WatchdogLock {
+  $Mutex = [System.Threading.Mutex]::new($false, (Get-WatchdogMutexName))
+  $Acquired = $false
+  try { $Acquired = $Mutex.WaitOne(120000) }
+  catch [System.Threading.AbandonedMutexException] { $Acquired = $true }
+
+  if (-not $Acquired) {
+    $Mutex.Dispose()
+    throw 'Timed out waiting for another pp2 operation on the watchdog'
+  }
+  return $Mutex
+}
+
+function Exit-WatchdogLock([System.Threading.Mutex]$Mutex) {
+  try { $Mutex.ReleaseMutex() } finally { $Mutex.Dispose() }
+}
+
+function Read-WatchdogPid {
+  $WatchPidPath = Join-Path $RunDir 'watchdog.pid'
+  if (-not (Test-Path $WatchPidPath)) { return $null }
+
+  $Value = 0
+  $Text = Get-Content $WatchPidPath -Raw -ErrorAction SilentlyContinue
+  if ($Text -and [int]::TryParse($Text.Trim(), [ref]$Value) -and $Value -gt 0) { return $Value }
+  return $null
+}
+
+function Test-WatchdogProcess([int]$ProcessId) {
+  <#
+  .SYNOPSIS
+    Whether the PID belongs to a pp2 watchdog rather than a recycled PID.
+  #>
+  $Process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+  if (-not $Process -or $Process.ProcessName -notin @('pwsh', 'powershell')) { return $false }
+
+  # CommandLine is unreadable (null) for a watchdog started from an elevated
+  # shell when we are not elevated. Fall back to the PowerShell process name
+  # there: refusing to manage the real watchdog is worse than the small
+  # chance that a recycled PID is another pwsh process.
+  $Info = $null
+  try { $Info = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop }
+  catch { return $true }
+  if (-not $Info) { return $false }
+  if (-not $Info.CommandLine) { return $true }
+  return [bool]($Info.CommandLine -match 'pp2-watchdog\.ps1')
+}
+
+function Stop-WatchdogProcessById([int]$WatchPid) {
+  & taskkill.exe /PID $WatchPid /F 2>&1 | Out-Null
+  $Deadline = (Get-Date).AddSeconds(5)
+  while ((Get-Date) -lt $Deadline) {
+    if (-not (Get-Process -Id $WatchPid -ErrorAction SilentlyContinue)) { return }
+    Start-Sleep -Milliseconds 100
+  }
+  throw "Failed to stop watchdog pid=$WatchPid. If it was started from an elevated shell, run pp2 from an elevated shell."
+}
+
+function Stop-Watchdog {
+  $Lock = Enter-WatchdogLock
+  try {
+    $WatchPidPath = Join-Path $RunDir 'watchdog.pid'
+    $WatchPid = Read-WatchdogPid
+    if (-not $WatchPid) {
+      if (Test-Path $WatchPidPath) { Remove-Item $WatchPidPath -ErrorAction SilentlyContinue }
+      Write-Host 'watchdog not running'
+      return
+    }
+    if (-not (Test-WatchdogProcess $WatchPid)) {
+      Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
+      Write-Host "watchdog not running (removed stale PID file; pid=$WatchPid is not a watchdog)"
+      return
+    }
+
+    Stop-WatchdogProcessById $WatchPid
+    Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
+    Write-Host "stopped watchdog pid=$WatchPid"
+  }
+  finally {
+    Exit-WatchdogLock $Lock
+  }
 }
 
 function Get-WatchedServices {
@@ -1034,70 +1129,123 @@ function Get-WatchedServices {
 }
 
 function Set-WatchedServices([string[]]$Name) {
+  # The watchdog reads this file without taking the lock. Replace it in one
+  # move so a tick never sees a truncated, empty file and skips every service.
   $Path = Join-Path $RunDir 'watchdog.services'
-  Set-Content -Path $Path -Value ($Name | Sort-Object -Unique) -Encoding UTF8
+  $TempPath = "$Path.$PID.tmp"
+  Set-Content -Path $TempPath -Value ($Name | Sort-Object -Unique) -Encoding UTF8
+  Move-Item -Path $TempPath -Destination $Path -Force
 }
 
 function Stop-Watching([string[]]$Name) {
   # A stopped service must not be resurrected by a watchdog that is still
   # running for the others.
-  $Path = Join-Path $RunDir 'watchdog.services'
-  if (-not (Test-Path $Path)) { return }
+  $Lock = Enter-WatchdogLock
+  try {
+    $Path = Join-Path $RunDir 'watchdog.services'
+    if (-not (Test-Path $Path)) { return }
 
-  $Remaining = @(Get-Content $Path | Where-Object { $_ -and $_ -notin $Name })
-  if ($Remaining.Count -eq 0) { Remove-Item $Path -ErrorAction SilentlyContinue }
-  else { Set-WatchedServices $Remaining }
+    $Remaining = @(Get-Content $Path | Where-Object { $_ -and $_ -notin $Name })
+    if ($Remaining.Count -eq 0) { Remove-Item $Path -ErrorAction SilentlyContinue }
+    else { Set-WatchedServices $Remaining }
+  }
+  finally {
+    Exit-WatchdogLock $Lock
+  }
+}
+
+function Wait-WatchdogReady([System.Diagnostics.Process]$Process, [int]$TimeoutSeconds = 30) {
+  <#
+  .SYNOPSIS
+    Wait until the watchdog has claimed watchdog.pid for itself.
+  #>
+  $Deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  while ((Get-Date) -lt $Deadline) {
+    if ((Read-WatchdogPid) -eq $Process.Id) { return $true }
+    if (-not (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue)) { return $false }
+    Start-Sleep -Milliseconds 100
+  }
+  return $false
 }
 
 function Start-WatchdogProcess([int]$Interval, [switch]$ReplaceExisting, [string[]]$Services) {
   if (-not $Interval) { $Interval = [int](Get-Setting 'watchdogInterval' 60) }
   $WatchPidPath = Join-Path $RunDir 'watchdog.pid'
-  $TempPidPath = Join-Path $RunDir 'watchdog.pid.new'
+  $OldPid = $null
+  $OldAlive = $false
+  $Process = $null
+  $Lock = Enter-WatchdogLock
+  try {
+    # Union with the current set: starting another service must not silently
+    # drop the services the running watchdog already covers. A bare
+    # `pp2 watchdog-start` names none, which means every autoRestart service.
+    $Targets = if ($Services) {
+      @($Services) + @(Get-WatchedServices)
+    }
+    else {
+      Initialize-Pp2Config
+      @($script:Config.services.PSObject.Properties.Name |
+        Where-Object { Get-ServiceProperty (Get-ServiceConfig $_) 'autoRestart' $false })
+    }
+    Set-WatchedServices $Targets
 
-  # Union with the current set: starting another service must not silently
-  # drop the services the running watchdog already covers. A bare
-  # `pp2 watchdog-start` names none, which means every autoRestart service.
-  $Targets = if ($Services) {
-    @($Services) + @(Get-WatchedServices)
-  }
-  else {
-    Initialize-Pp2Config
-    @($script:Config.services.PSObject.Properties.Name |
-      Where-Object { Get-ServiceProperty (Get-ServiceConfig $_) 'autoRestart' $false })
-  }
-  Set-WatchedServices $Targets
+    $OldPid = Read-WatchdogPid
+    $OldAlive = $OldPid -and (Test-WatchdogProcess $OldPid)
+    if ($OldPid -and -not $OldAlive) {
+      # A stale PID file can name a process that now belongs to someone else.
+      Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
+      $OldPid = $null
+    }
 
-  if (-not $ReplaceExisting -and (Test-Path $WatchPidPath)) {
-    $WatchPid = [int](Get-Content $WatchPidPath -Raw)
-    if (Get-Process -Id $WatchPid -ErrorAction SilentlyContinue) {
-      Write-Host "watchdog already running pid=$WatchPid"
+    if (-not $ReplaceExisting -and $OldAlive) {
+      Write-Host "watchdog already running pid=$OldPid"
       return
     }
-    Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
+
+    # Stop the old watchdog before starting the new one. Otherwise the new
+    # watchdog writes its own PID to watchdog.pid while we are still reading
+    # that file to find the old PID, and we kill the process we just started.
+    if ($OldAlive) {
+      Stop-WatchdogProcessById $OldPid
+      Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
+    }
+
+    $Process = Start-Process -FilePath (Get-PwshPath) -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $ModuleRoot 'lib/pp2-watchdog.ps1'), '-Interval', $Interval, '-Root', $Root, '-ConfigPath', $script:ConfigPath) -WindowStyle Hidden -RedirectStandardError (Join-Path $LogDir 'watchdog.err.log') -PassThru
+  }
+  finally {
+    Exit-WatchdogLock $Lock
   }
 
-  $Process = Start-Process -FilePath (Get-PwshPath) -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $ModuleRoot 'lib/pp2-watchdog.ps1'), '-Interval', $Interval, '-Root', $Root, '-ConfigPath', $script:ConfigPath) -WindowStyle Hidden -PassThru
-  Set-Content -Path $TempPidPath -Value $Process.Id -NoNewline
-  Start-Sleep -Milliseconds 500
+  # The watchdog claims watchdog.pid itself under the same lock, so we must
+  # release the lock before waiting for it to finish loading.
+  $Ready = Wait-WatchdogReady $Process
+  if (-not $Ready) {
+    $Existing = Read-WatchdogPid
+    if ($Existing -and $Existing -ne $Process.Id -and (Test-WatchdogProcess $Existing)) {
+      # Another pp2 command won the race while our watchdog was loading.
+      if (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue) {
+        Stop-WatchdogProcessById $Process.Id
+      }
+      Write-Host "watchdog already running pid=$Existing"
+      return
+    }
 
-  if (-not (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue)) {
-    Remove-Item $TempPidPath -ErrorAction SilentlyContinue
-    Write-Host 'WARNING: watchdog failed to start'
+    if (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue) {
+      Stop-WatchdogProcessById $Process.Id
+    }
+    if ((Read-WatchdogPid) -eq $Process.Id) {
+      Remove-Item $WatchPidPath -ErrorAction SilentlyContinue
+    }
+    Write-Host "WARNING: watchdog failed to start (see $(Join-Path $LogDir 'watchdog.err.log'))"
     return
   }
 
-  if ($ReplaceExisting -and (Test-Path $WatchPidPath)) {
-    $OldPid = [int](Get-Content $WatchPidPath -Raw)
-    if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) {
-      & taskkill.exe /PID $OldPid /F 2>&1 | Out-Null
-      Write-Host "restarted watchdog (old=$OldPid -> new=$($Process.Id))"
-    }
+  if ($OldAlive) {
+    Write-Host "restarted watchdog (old=$OldPid -> new=$($Process.Id))"
   }
   else {
     Write-Host "started watchdog pid=$($Process.Id)"
   }
-
-  Move-Item -Path $TempPidPath -Destination $WatchPidPath -Force
 }
 
 function Start-WatchdogIfNeeded([string[]]$Name = @('all')) {
@@ -1578,8 +1726,8 @@ function Show-WatchdogStatus {
   $WatchPidPath = Join-Path $RunDir 'watchdog.pid'
   if (-not (Test-Path $WatchPidPath)) { Write-Host 'watchdog not running'; return }
 
-  $WatchPid = [int](Get-Content $WatchPidPath -Raw)
-  if (Get-Process -Id $WatchPid -ErrorAction SilentlyContinue) { Write-Host "watchdog running pid=$WatchPid" }
+  $WatchPid = Read-WatchdogPid
+  if ($WatchPid -and (Test-WatchdogProcess $WatchPid)) { Write-Host "watchdog running pid=$WatchPid" }
   else { Write-Host 'watchdog not running (stale PID file)' }
 }
 
