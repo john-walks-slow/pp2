@@ -80,6 +80,9 @@ repository above.
 ## Quick Start
 
 ```pwsh
+# Show help (same as running `pp2` with no arguments)
+pp2 help
+
 # Show service status
 pp2 status
 

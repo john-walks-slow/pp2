@@ -32,6 +32,9 @@ function pp2 {
         [string]$Config
     )
 
+    # A bare `pp2` should print usage, not an empty status table.
+    if ($PSBoundParameters.Count -eq 0) { $Action = 'help' }
+
     $ErrorActionPreference = 'Stop'
 
     # Resolve the state root per invocation so PP2_HOME changes take effect

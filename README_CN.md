@@ -77,6 +77,9 @@ pp2 help
 ## 快速开始
 
 ```pwsh
+# 显示帮助（直接运行 `pp2` 等同于 `pp2 help`）
+pp2 help
+
 # 显示服务状态
 pp2 status
 
